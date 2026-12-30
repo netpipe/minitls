@@ -7,7 +7,7 @@
  * Features:
  *  - ECDHE key exchange: X25519, secp256r1, secp384r1
  *  - AES-128/256-GCM, PRF-SHA256 / PRF-SHA384
- *  - X.509: DER parse, chain build+verify vs CA bundle, expiry, hostname/SAN
+ *  - X. : DER parse, chain build+verify vs CA bundle, expiry, hostname/SAN
  *  - Cert signatures: RSA PKCS#1 v1.5, RSA-PSS, ECDSA (P-256/P-384), SHA-256/384/512
  *  - SNI, HTTP/1.1 GET, redirect following, chunked transfer decoding
  *
@@ -357,8 +357,38 @@ static void gcm_crypt(const aes_ctx*k,const u8 H[16],const u8 iv[12],
 /* returns 0 on tag ok */
 static int gcm_decrypt(const aes_ctx*k,const u8 H[16],const u8 iv[12],
                        const u8*aad,size_t aadlen,const u8*in,size_t len,u8*out,const u8 tag[16]){
+  u8 J0[16],ctr[16],ks[16],Z[16];
+  memcpy(J0,iv,12); put_be32(J0+12,1);
+  memset(Z,0,16);
+  
+  // Hash AAD
+  for(size_t i=0;i<aadlen;i+=16){ u8 b[16]; memset(b,0,16);
+    memcpy(b,aad+i,(aadlen-i<16)?aadlen-i:16); gcm_block(Z,b,H); }
+    
+  memcpy(ctr,J0,16);
+  
+  // Decrypt and Hash Ciphertext (in)
+  for(size_t i=0;i<len;i+=16){
+    for(int j=15;j>=12;j--) if(++ctr[j]) break;
+    aes_enc(k,ctr,ks);
+    size_t n=(len-i<16)?len-i:16;
+    for(size_t j=0;j<n;j++) out[i+j]=in[i+j]^ks[j]; // Decrypt
+    
+    // Hash the CIPHERTEXT (in+i), not the plaintext (out+i)
+    u8 b[16]; memset(b,0,16); memcpy(b,in+i,n); 
+    gcm_block(Z,b,H);
+  }
+  
+  // Finalize GHASH
+  u8 lb[16]; put_be64(lb,(u64)aadlen*8); put_be64(lb+8,(u64)len*8);
+  gcm_block(Z,lb,H);
+  
+  // Generate Tag
+  aes_enc(k,J0,ks);
   u8 mytag[16];
-  gcm_crypt(k,H,iv,aad,aadlen,in,len,out,mytag);
+  for(int i=0;i<16;i++) mytag[i]=ks[i]^Z[i];
+  
+  // Constant-time compare
   int diff=0; for(int i=0;i<16;i++) diff|=mytag[i]^tag[i];
   return diff? -1 : 0;
 }
@@ -440,7 +470,11 @@ static void mont_init(mont_ctx*c,const bn_t*m){
   u32 x=c->m.l[0];
   for(int i=0;i<5;i++) x*=2-c->m.l[0]*x;      /* x = m0^-1 mod 2^32 */
   c->np=(u32)0-x;                              /* np: m0*np = -1 */
-  bn_t v; bn_zero(&v); v.l[0]=1;
+bn_t v;
+bn_zero(&v);
+v.n = c->s;       /* Important: operate on all modulus limbs */
+v.l[0] = 1;
+
   for(int i=0;i<64*c->s;i++){                  /* v = 2^(64s) mod m */
     u32 carry=v.l[c->s-1]>>31;
     for(int j=c->s-1;j>0;j--) v.l[j]=(v.l[j]<<1)|(v.l[j-1]>>31);
@@ -460,8 +494,34 @@ static void mont_mul(const mont_ctx*c,const bn_t*a,const bn_t*b,bn_t*out){
     for(int j=1;j<s;j++){ x=(u64)q*c->m.l[j]+t[j]+cc; t[j-1]=(u32)x; cc=x>>32; }
     x=(u64)t[s]+cc; t[s-1]=(u32)x; t[s]=t[s+1]+(u32)(x>>32); t[s+1]=0;
   }
-  memcpy(out->l,t,4*s); memset(out->l+s,0,4*(BN_LIMBS-s)); out->n=s; bn_norm(out);
-  if(bn_cmp(out,&c->m)>=0) bn_sub(out,&c->m);
+u32 high = t[s];
+
+  memcpy(out->l, t, 4*s);
+  memset(out->l+s, 0, 4*(BN_LIMBS-s));
+  out->n = s;
+
+  if (high || bn_cmp(out, &c->m) >= 0) {
+    u32 borrow = bn_sub(out, &c->m);
+    if (high < borrow)
+      die("Montgomery reduction underflow");
+    high -= borrow;
+  }
+
+  if (high != 0)
+    die("Montgomery reduction overflow");
+
+  bn_norm(out);
+
+
+/* The Montgomery result may have an extra high limb. */
+if(high || bn_cmp(out, &c->m) >= 0) {
+    u32 borrow = bn_sub(out, &c->m);
+    high -= borrow;
+    if(high != 0) {
+        die("Montgomery reduction overflow");
+    }
+}
+
 }
 static void bn_modpow(bn_t*out,const bn_t*base,const bn_t*exp,const bn_t*mod){
   mont_ctx c; mont_init(&c,mod);
@@ -547,11 +607,11 @@ static void curves_init(void){
     bn_t x2,x3,ax,t;
     bn_modmul(&c->gx,&c->gx,&c->p,&x2);
     bn_modmul(&x2,&c->gx,&c->p,&x3);
-    bn_modadd(&t,&x2,&x2,&c->p); bn_modadd(&ax,&t,&x2,&c->p);      /* 3x^2 */
-    bn_modsub(&t,&c->gy,&c->gx,&c->p);                              /* placeholder reuse */
-    bn_modmul(&c->gy,&c->gy,&c->p,&t);                              /* y^2 */
-    bn_modsub(&t,&t,&x3,&c->p);                                     /* y^2 - x^3 */
-    bn_modsub(&c->b,&t,&ax,&c->p);                                  /* ... - a*x */
+    bn_modadd(&t,&c->gx,&c->gx,&c->p);
+    bn_modadd(&ax,&t,&c->gx,&c->p);                                /* 3x */
+    bn_modmul(&c->gy,&c->gy,&c->p,&t);                             /* y^2 */
+    bn_modsub(&t,&t,&x3,&c->p);                                    /* y^2 - x^3 */
+    bn_modadd(&c->b,&t,&ax,&c->p);                                 /* b = y^2 - x^3 + 3x */
   }
 }
 static const curve_t *curve_by_id(int id){ return id==CURVE_P256?&C256:&C384; }
@@ -607,8 +667,8 @@ static int ec_on_curve(const curve_t*c,const bn_t*x,const bn_t*y){
   bn_zero(&three); three.l[0]=3;
   bn_modmul_c(&cp,x,x,&x2);
   bn_modmul_c(&cp,&x2,x,&x3);
-  bn_modadd(&rhs,&x2,&x2,&c->p); bn_modadd(&rhs,&rhs,&x2,&c->p);
-  bn_modsub(&rhs,&rhs,&three,&c->p);
+  bn_modadd(&rhs,x,x,&c->p); bn_modadd(&rhs,&rhs,x,&c->p);
+  bn_modsub(&rhs,&x3,&rhs,&c->p);
   bn_modadd(&rhs,&rhs,&c->b,&c->p);
   bn_modmul_c(&cp,y,y,&y2);
   return bn_cmp(&rhs,&y2)==0;
@@ -974,6 +1034,15 @@ static void print_dn(FILE*f,const u8*dn,size_t n){
 static int rsa_pubop(const bn_t*n,const bn_t*e,const u8*sig,size_t siglen,u8*out,size_t outlen){
   bn_t s,m;
   bn_from_be(&s,sig,siglen);
+  fprintf(stderr, "RSA sig bits=%d, modulus bits=%d, exponent bits=%d\n",
+        bn_bits(&s), bn_bits(n), bn_bits(e));
+fprintf(stderr, "RSA exponent = ");
+for (int i = (bn_bits(e) + 7) / 8 - 1; i >= 0; --i) {
+    unsigned byte = (e->l[i / 4] >> ((i % 4) * 8)) & 0xff;
+    fprintf(stderr, "%02x", byte);
+}
+fprintf(stderr, "\n");
+
   if(bn_cmp(&s,n)>=0) return -1;
   bn_modpow(&m,&s,e,n);
   size_t k=(bn_bits(n)+7)/8;
@@ -988,6 +1057,10 @@ static int rsa_pkcs1_verify(const bn_t*n,const bn_t*e,const hash_t*h,
   if(siglen!=k) return -1;
   u8 em[512];
   if(rsa_pubop(n,e,sig,siglen,em,sizeof em)) return -1;
+  fprintf(stderr, "RSA EM first 16 bytes: ");
+for (int i = 0; i < 16; i++)
+    fprintf(stderr, "%02x", em[i]);
+fprintf(stderr, "\n");
   static const u8 pre256[]={0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20};
   static const u8 pre384[]={0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30};
   static const u8 pre512[]={0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40};
@@ -1086,6 +1159,14 @@ static int x509_check_sig(const x509_t*child,const x509_t*issuer){
   hash_once(child->sig_hash,child->tbs,child->tbslen,digest);
   switch(child->sig_alg){
     case SIG_RSA:
+    	fprintf(stderr,
+    "DEBUG cert signature: alg=%d hash_len=%zu "
+    "issuer_pk_type=%d sig_len=%zu issuer_bits=%d\n",
+    child->sig_alg,
+    child->sig_hash->hlen,
+    issuer->pk_type,
+    child->siglen,
+    bn_bits(&issuer->rsa_n));
       if(issuer->pk_type!=PK_RSA) return -1;
       return rsa_pkcs1_verify(&issuer->rsa_n,&issuer->rsa_e,child->sig_hash,digest,child->sig,child->siglen);
     case SIG_RSA_PSS:
@@ -1228,6 +1309,7 @@ typedef struct {
   int cenc,senc,got_ccs;
   u8 recbuf[MAX_REC];
   x509_t chain[MAX_CHAIN]; int nchain;
+  u8 *cert_body;                /* backing storage for parsed x509_t slices */
 } tls_t;
 
 static void hs_note(tls_t*t,const u8*d,size_t n){ buf_put(&t->hs,d,n); }
@@ -1329,13 +1411,14 @@ static int tls_get_hs(tls_t*t,u8*mtype,u8**body,size_t*blen){
         u8*m=xmalloc(*blen);
         memcpy(m,t->rx.p+4,*blen);
         buf_consume(&t->rx,need);
+        *body=m;
         return 0;
       }
     }
     int type; u8*p; size_t n;
     if(tls_read_record(t,&type,&p,&n)) return -1;
     if(type==22){ hs_note(t,p,n); buf_put(&t->rx,p,n); }
-    else if(type==20){ t->got_ccs=1; }
+    else if(type==20){ t->got_ccs=1; t->senc=1; } // <--- Added t->senc=1 here
     else if(type==21){
       if(n>=2) logf("TLS alert from server: [%s] %s",p[0]==2?"fatal":"warning",alert_name(p[1]));
       return -1;
@@ -1395,6 +1478,10 @@ static int ske_verify_sig(const x509_t*leaf,int halg,int salg,
   if(!h) return -1;
   u8 digest[MAXHASH];
   hash_once(h,msg,msglen,digest);
+  fprintf(stderr, "SKE digest: ");
+for (size_t i = 0; i < h->hlen; i++)
+    fprintf(stderr, "%02x", digest[i]);
+fprintf(stderr, "\n");
   if(salg==1) return rsa_pkcs1_verify(&leaf->rsa_n,&leaf->rsa_e,h,digest,sig,siglen);
   if(salg==3) return ecdsa_verify(leaf,h,digest,sig,siglen);
   if(salg==8) return rsa_pss_verify(&leaf->rsa_n,&leaf->rsa_e,h,(int)h->hlen,digest,sig,siglen);
@@ -1426,12 +1513,28 @@ static void tls_handshake(tls_t*t){
     put_be16(msg+n,6); n+=2;
     put_be16(msg+n,0x001D); n+=2; put_be16(msg+n,0x0017); n+=2; put_be16(msg+n,0x0018); n+=2;
   }
-  { /* ec_point_formats: uncompressed */
+  { /* supported_versions */
+    put_be16(msg+n,0x002B); n+=2; // Extension type 43
+    put_be16(msg+n,3); n+=2;      // Total extension data length = 3
+    msg[n++]=2;                   // SupportedVersions list length = 2
+    put_be16(msg+n,0x0303); n+=2; // TLS 1.2
+  }
+  { /* ALPN: Advertise HTTP/1.1 */
+    put_be16(msg+n,0x0010); n+=2; // Extension type 16
+    put_be16(msg+n,11); n+=2;     // Total extension data length = 11
+    put_be16(msg+n,9); n+=2;      // ProtocolNameList length = 9
+    msg[n++]=8;                   // ProtocolName length = 8
+    memcpy(msg+n,"http/1.1",8); n+=8;
+  }
+    { /* ec_point_formats: uncompressed */
     put_be16(msg+n,0x000B); n+=2; put_be16(msg+n,2); n+=2;
     msg[n++]=1; msg[n++]=0;
   }
   { /* signature_algorithms */
-    static const u16 sa[]={0x0403,0x0503,0x0401,0x0501,0x0601,0x0804,0x0805,0x0806};
+static const u16 sa[]={
+    0x0403,0x0503,0x0401,0x0501,0x0601
+};
+
     put_be16(msg+n,0x000D); n+=2;
     put_be16(msg+n,(u16)(2+2*(int)(sizeof sa/2))); n+=2;
     put_be16(msg+n,(u16)(2*(int)(sizeof sa/2))); n+=2;
@@ -1484,6 +1587,8 @@ static void tls_handshake(tls_t*t){
       }
       if(!t->nchain) die("no parsable certificates from server");
       got_cert=1;
+      if(t->cert_body) free(t->cert_body);
+      t->cert_body=body;         /* x509_t members reference slices inside body */
       logf("received %d certificate(s):",t->nchain);
       for(int i=0;i<t->nchain;i++){
         fprintf(stderr,"    [%d] subject: ",i);
@@ -1492,7 +1597,7 @@ static void tls_handshake(tls_t*t){
         print_dn(stderr,t->chain[i].issuer,t->chain[i].issuerlen);
         fprintf(stderr,"\n");
       }
-      free(body);
+      /* body retained in t->cert_body until handshake verification finishes */
     } else if(mt==12){                            /* ServerKeyExchange */
       cur_t c={body,bl,0};
       u8 ctype=c_u8(&c);
@@ -1546,6 +1651,21 @@ static void tls_handshake(tls_t*t){
     memcpy(sm+smn,t->sr,32); smn+=32;
     sm[smn++]=3; sm[smn++]=0; sm[smn++]=ske_curve; sm[smn++]=(u8)ske_publen;
     memcpy(sm+smn,ske_pub,ske_publen); smn+=ske_publen;
+    
+    fprintf(stderr, "SKE hash alg=%u, signature alg=%u\n",
+        ske_halg, ske_salg);
+fprintf(stderr, "SKE curve=%02x, public key length=%zu, signature length=%zu\n",
+        ske_curve, ske_publen, ske_siglen);
+fprintf(stderr, "Leaf RSA modulus bits=%d, exponent bits=%d\n",
+        bn_bits(&t->chain[0].rsa_n),
+        bn_bits(&t->chain[0].rsa_e));
+
+fprintf(stderr, "SKE signed message length=%zu\n", smn);
+fprintf(stderr, "SKE signed message first 16 bytes: ");
+for (int i = 0; i < 16; i++)
+    fprintf(stderr, "%02x", sm[i]);
+fprintf(stderr, "\n");
+
     if(ske_verify_sig(&t->chain[0],ske_halg,ske_salg,ske_sig,ske_siglen,sm,smn))
       die("ServerKeyExchange signature verification FAILED");
     logf("SKE signature OK (%s)",ske_salg==1?"RSA":ske_salg==3?"ECDSA":ske_salg==8?"RSA-PSS":"?");
@@ -1615,6 +1735,8 @@ static void tls_handshake(tls_t*t){
     break;
   }
   logf("TLS handshake complete");
+  free(t->cert_body);
+  t->cert_body=NULL;
 }
 
 /* ------------------------------------------------------------- app data I/O */
