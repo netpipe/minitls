@@ -164,7 +164,7 @@ static void s512_blk(sha512_ctx*c,const u8*p){
     w[i]=0; for(int j=0;j<8;j++) w[i]=(w[i]<<8)|p[8*i+j];
   }
   for(int i=16;i<80;i++){
-    u64 s0=ROR64(w[i-1],1)^ROR64(w[i-1],8)^(w[i-1]>>7);
+    u64 s0=ROR64(w[i-15],1)^ROR64(w[i-15],8)^(w[i-15]>>7);   /* sigma0 uses w[i-15] (FIPS 180-4) */
     u64 s1=ROR64(w[i-2],19)^ROR64(w[i-2],61)^(w[i-2]>>6);
     w[i]=w[i-16]+s0+w[i-7]+s1;
   }
@@ -372,11 +372,11 @@ static int gcm_decrypt(const aes_ctx*k,const u8 H[16],const u8 iv[12],
     for(int j=15;j>=12;j--) if(++ctr[j]) break;
     aes_enc(k,ctr,ks);
     size_t n=(len-i<16)?len-i:16;
-    for(size_t j=0;j<n;j++) out[i+j]=in[i+j]^ks[j]; // Decrypt
-    
-    // Hash the CIPHERTEXT (in+i), not the plaintext (out+i)
-    u8 b[16]; memset(b,0,16); memcpy(b,in+i,n); 
+    // copy the CIPHERTEXT block first: out and in may overlap (the record is decrypted in place, out = in-8),
+    // so writing the plaintext would overwrite ciphertext bytes that GHASH still needs
+    u8 b[16]; memset(b,0,16); memcpy(b,in+i,n);
     gcm_block(Z,b,H);
+    for(size_t j=0;j<n;j++) out[i+j]=b[j]^ks[j]; // Decrypt
   }
   
   // Finalize GHASH
@@ -417,9 +417,10 @@ static size_t b64_decode(const char*in,size_t inlen,u8*out){
 typedef struct { u32 l[BN_LIMBS]; int n; } bn_t;
 static void bn_zero(bn_t*a){ memset(a,0,sizeof*a); a->n=1; }
 static void bn_norm(bn_t*a){ while(a->n>1 && !a->l[a->n-1]) a->n--; }
-static int bn_cmp(const bn_t*a,const bn_t*b){
-  if(a->n!=b->n) return a->n<b->n?-1:1;
-  for(int i=a->n-1;i>=0;i--) if(a->l[i]!=b->l[i]) return a->l[i]<b->l[i]?-1:1;
+static int bn_cmp(const bn_t*a,const bn_t*b){       /* compares values: leading zero limbs do not count */
+  int an=a->n, bn=b->n; while(an>1&&!a->l[an-1]) an--; while(bn>1&&!b->l[bn-1]) bn--;
+  if(an!=bn) return an<bn?-1:1;
+  for(int i=an-1;i>=0;i--) if(a->l[i]!=b->l[i]) return a->l[i]<b->l[i]?-1:1;
   return 0;
 }
 static u32 bn_sub(bn_t*a,const bn_t*b){       /* a -= b, returns borrow */
@@ -552,7 +553,8 @@ static void bn_modadd(bn_t*out,const bn_t*a,const bn_t*b,const bn_t*m){
   out->n=m->n; memset(out->l+m->n,0,4*(BN_LIMBS-m->n));
   if(carry || bn_cmp(out,m)>=0) bn_sub(out,m);
 }
-static void bn_modsub(bn_t*out,const bn_t*a,const bn_t*b,const bn_t*m){
+static void bn_modsub(bn_t*out,const bn_t*a,const bn_t*b_in,const bn_t*m){
+  bn_t bcopy=*b_in; const bn_t*b=&bcopy;      /* out may be the same object as b: copy it before *out=*a */
   if(bn_cmp(a,b)>=0){ *out=*a; bn_sub(out,b); }
   else { *out=*a;
     u64 carry=0;
@@ -592,7 +594,7 @@ static curve_t C256,C384;
 static void curves_init(void){
   curve_bn(&C256.p,"FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF");
   curve_bn(&C256.n,"FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551");
-  curve_bn(&C256.gx,"6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4B139C1E6F3B3EE");
+  curve_bn(&C256.gx,"6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296");   /* official P-256 Gx (FIPS 186-4) */
   curve_bn(&C256.gy,"4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5");
   C256.id=CURVE_P256; C256.flen=32;
   curve_bn(&C384.p,"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF");
@@ -683,14 +685,15 @@ static void fe255_sub(fe255*r,const fe255*a,const fe255*b){
   for(int i=0;i<5;i++) r->v[i]=a->v[i]+p2.v[i]-b->v[i];
 }
 static void fe255_mul(fe255*r,const fe255*a,const fe255*b){
-  __int128 t0,t1,t2,t3,t4;
+  unsigned __int128 t0,t1,t2,t3,t4;
   u64 a0=a->v[0],a1=a->v[1],a2=a->v[2],a3=a->v[3],a4=a->v[4];
   u64 b0=b->v[0],b1=b->v[1],b2=b->v[2],b3=b->v[3],b4=b->v[4];
-  t0=(__int128)a0*b0+19*((__int128)a1*b4+a2*b3+a3*b2+a4*b1);
-  t1=(__int128)a0*b1+a1*b0+19*((__int128)a2*b4+a3*b3+a4*b2);
-  t2=(__int128)a0*b2+a1*b1+a2*b0+19*((__int128)a3*b4+a4*b3);
-  t3=(__int128)a0*b3+a1*b2+a2*b1+a3*b0+19*((__int128)a4*b4);
-  t4=(__int128)a0*b4+a1*b3+a2*b2+a3*b1+a4*b0;
+  typedef unsigned __int128 u128;           /* every product must be 128-bit: limbs are ~2^51, a u64*u64 product overflows */
+  t0=(u128)a0*b0+19*((u128)a1*b4+(u128)a2*b3+(u128)a3*b2+(u128)a4*b1);
+  t1=(u128)a0*b1+(u128)a1*b0+19*((u128)a2*b4+(u128)a3*b3+(u128)a4*b2);
+  t2=(u128)a0*b2+(u128)a1*b1+(u128)a2*b0+19*((u128)a3*b4+(u128)a4*b3);
+  t3=(u128)a0*b3+(u128)a1*b2+(u128)a2*b1+(u128)a3*b0+19*((u128)a4*b4);
+  t4=(u128)a0*b4+(u128)a1*b3+(u128)a2*b2+(u128)a3*b1+(u128)a4*b0;
   u64 c;
   c=(u64)(t0>>51); t0&=M51; t1+=c;
   c=(u64)(t1>>51); t1&=M51; t2+=c;
@@ -723,6 +726,11 @@ static void fe255_tobytes(u8 out[32],const fe255*a){
   c=t.v[3]>>51; t.v[3]&=M51; t.v[4]+=c;
   c=t.v[4]>>51; t.v[4]&=M51; t.v[0]+=19*c;
   c=t.v[0]>>51; t.v[0]&=M51; t.v[1]+=c;
+  { /* final reduction: if t >= p = 2^255-19, subtract p (add 19, drop bit 255) */
+    u64 q=(t.v[0]+19)>>51; q=(t.v[1]+q)>>51; q=(t.v[2]+q)>>51; q=(t.v[3]+q)>>51; q=(t.v[4]+q)>>51;
+    t.v[0]+=19*q;
+    c=t.v[0]>>51; t.v[0]&=M51; t.v[1]+=c; c=t.v[1]>>51; t.v[1]&=M51; t.v[2]+=c;
+    c=t.v[2]>>51; t.v[2]&=M51; t.v[3]+=c; c=t.v[3]>>51; t.v[3]&=M51; t.v[4]+=c; t.v[4]&=M51; }
   u64 w[4];
   w[0]=t.v[0]|(t.v[1]<<51);
   w[1]=(t.v[1]>>13)|(t.v[2]<<38);
@@ -764,8 +772,8 @@ static void x25519(u8 out[32],const u8 k_in[32],const u8 u_in[32]){
     fe255_mul(&x2,&AA,&BB);
     fe255_mul_small(&t1,&E,121665); fe255_add(&t1,&t1,&AA); fe255_mul(&z2,&E,&t1);
   }
-  if(swap){ fe255 tmp; tmp=x2;x2=x3;x3=tmp; }
-  static const u8 pm2[32]={0xed,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+  if(swap){ fe255 tmp; tmp=x2;x2=x3;x3=tmp; tmp=z2;z2=z3;z3=tmp; }   /* swap z too */
+  static const u8 pm2[32]={0xeb,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
                            0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x7f};
   fe255 iz,t;
   fe255_pow(&iz,&z2,pm2);
@@ -1907,7 +1915,7 @@ static void http_exchange(tls_t*t,const char*host,int port,const char*path,
       snprintf(m->location,sizeof m->location,"%s",v);
     }
   }
-  logf("HTTP %d%s%s",m->status,chunked?" (chunked)":(clen>=0?"":" (read until close)"));
+  logf("HTTP %d%s",m->status,chunked?" (chunked)":(clen>=0?"":" (read until close)"));
   if((m->status>=300&&m->status<400)||m->status==204||m->status==304) return;
   if(chunked) stream_chunked(&r,out);
   else if(clen>=0) stream_fixed(&r,out,clen);
