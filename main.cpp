@@ -130,6 +130,7 @@ struct Writer {
   void u24(uint32_t x) { b.push_back((uint8_t)(x >> 16)); b.push_back((uint8_t)(x >> 8)); b.push_back((uint8_t)x); }
   void i64(int64_t v) { uint64_t x = (uint64_t)v; for (int i = 7; i >= 0; i--) b.push_back((uint8_t)(x >> (8 * i))); }
   void raw(const void* d, size_t n) {
+    if (n == 0) return;
     size_t o = b.size(); b.resize(o + n); memcpy(b.data() + o, d, n);
   }
   void str8(const std::string& s) { u8((uint8_t)s.size()); raw(s.data(), s.size()); }
@@ -143,12 +144,15 @@ struct Reader {
   uint16_t u16() { uint16_t a = u8(), b = u8(); return (uint16_t)((a << 8) | b); }
   uint32_t u24() { uint32_t a = u8(), b = u8(), c = u8(); return (a << 16) | (b << 8) | c; }
   int64_t i64() { uint64_t x = 0; for (int k = 0; k < 8; k++) x = (x << 8) | u8(); return (int64_t)x; }
+  size_t rem() const { return i <= n ? n - i : 0; }
   void take(uint8_t* d, size_t k) {
+    if (k == 0) return;
     if (i + k > n) { ok = false; memset(d, 0, k); return; }
     memcpy(d, p + i, k); i += k;
   }
   std::vector<uint8_t> vec(size_t k) {
     std::vector<uint8_t> v(k);
+    if (k == 0) return v;
     if (i + k > n) { ok = false; return v; }
     memcpy(v.data(), p + i, k); i += k; return v;
   }
@@ -161,6 +165,7 @@ struct Reader {
 struct Sha256 {
   static const size_t DIGEST = 32, BLOCK = 64;
   uint32_t h[8]; uint8_t buf[64]; uint64_t nbytes; size_t buflen;
+  Sha256() { init(); }      // the Connection transcript was never init()ed: random start state per side
 
   void init() {
     static const uint32_t iv[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -197,6 +202,7 @@ struct Sha256 {
     st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=hh;
   }
   void update(const void* data, size_t len) {
+    if (len == 0) return;                          // (data may be NULL then)
     const uint8_t* p = (const uint8_t*)data; nbytes += len;
     if (buflen) {
       size_t want = 64 - buflen; if (want > len) want = len;
@@ -226,6 +232,7 @@ static void sha256(const void* d, size_t n, uint8_t out[32]) {
 struct Sha512 {
   static const size_t DIGEST = 64, BLOCK = 128;
   uint64_t h[8]; uint8_t buf[128]; uint64_t nbytes; size_t buflen;
+  Sha512() { init(); }
 
   void init() {
     static const uint64_t iv[8] = {
@@ -259,7 +266,7 @@ struct Sha512 {
     uint64_t w[80];
     for (int i = 0; i < 16; i++) w[i] = load64_be(p + 8 * i);
     for (int i = 16; i < 80; i++) {
-      uint64_t s0 = rotr64(w[i-1],1) ^ rotr64(w[i-1],8) ^ (w[i-1] >> 7);
+      uint64_t s0 = rotr64(w[i-15],1) ^ rotr64(w[i-15],8) ^ (w[i-15] >> 7);
       uint64_t s1 = rotr64(w[i-2],19) ^ rotr64(w[i-2],61) ^ (w[i-2] >> 6);
       w[i] = w[i-16] + s0 + w[i-7] + s1;
     }
@@ -276,6 +283,7 @@ struct Sha512 {
     st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=hv;
   }
   void update(const void* data, size_t len) {
+    if (len == 0) return;                          // (data may be NULL then)
     const uint8_t* p = (const uint8_t*)data; nbytes += len;
     if (buflen) {
       size_t want = 128 - buflen; if (want > len) want = len;
@@ -342,7 +350,7 @@ static void hkdf_expand(const uint8_t* prk, size_t prklen,
                         uint8_t* out, size_t outlen) {
   uint8_t t[H::DIGEST]; size_t tlen = 0; uint8_t ctr = 1;
   while (outlen > 0) {
-    H h; uint8_t k0[H::BLOCK] = {0};
+    uint8_t k0[H::BLOCK] = {0};
     memcpy(k0, prk, prklen);
     uint8_t inner[H::DIGEST];
     { H x; x.init();
@@ -404,7 +412,7 @@ static void chacha20_xor(const uint8_t key[32], uint32_t counter,
 struct Poly1305 {
   uint32_t r[5], h[5], pad[4];
   size_t leftover = 0;
-  uint8_t buffer[17];
+  uint8_t buffer[16];                             // Poly1305 blocks are 16 bytes (was 17)
   bool is_final = false;
 
   void init(const uint8_t key[32]) {
@@ -444,10 +452,10 @@ struct Poly1305 {
   }
   void update(const uint8_t* p, size_t n) {
     while (n > 0) {
-      if (leftover == 17) { process(buffer); leftover = 0; }
-      size_t want = 17 - leftover; if (want > n) want = n;
+      size_t want = 16 - leftover; if (want > n) want = n;
       memcpy(buffer + leftover, p, want);
       leftover += want; p += want; n -= want;
+      if (leftover == 16) { process(buffer); leftover = 0; }
     }
   }
   void final(uint8_t mac[16]) {
@@ -456,7 +464,7 @@ struct Poly1305 {
     if (leftover) {
       size_t i = leftover;
       buffer[i++] = 1;
-      for (; i < 17; i++) buffer[i] = 0;
+      for (; i < 16; i++) buffer[i] = 0;
       is_final = true;
       process(buffer);
     }
@@ -559,7 +567,7 @@ static void fe_carry(fe& f) {
   for (int pass = 0; pass < 2; pass++)
     for (int i = 0; i < 10; i++) {
       int64_t c = fe_carry_div(f.v[i], FBITS[i]);
-      f.v[i] -= c << FBITS[i];
+      f.v[i] -= c * ((int64_t)1 << FBITS[i]);   // (c may be negative: no << on it)
       if (i < 9) f.v[i + 1] += c;
       else       f.v[0]     += c * 19;          // 2^255 == 19
     }
@@ -622,6 +630,7 @@ static void fe_tobytes(uint8_t out[32], fe f) {
     acc |= (uint64_t)f.v[k] << accbits; accbits += FBITS[k];
     while (accbits >= 8) { t[pos++] = (uint8_t)acc; acc >>= 8; accbits -= 8; }
   }
+  if (pos < 32) t[pos] = (uint8_t)acc;          // the last 7 bits (255 = 31*8 + 7) were never written
   t[31] &= 0x7f;
   uint8_t u[32]; memcpy(u, t, 32);
   uint16_t c = 19;
@@ -696,7 +705,7 @@ static void x25519_base(uint8_t out[32], const uint8_t scalar[32]) {
 // ===========================================================================
 
 struct BN { uint32_t w[32]; };                  // little-endian, 1024 bits
-static const uint32_t Lw[8] = { 0x5cf5d3edu, 0x5812631au, 0xd69cf7a2u, 0x14def9deu,
+static const uint32_t Lw[8] = { 0x5cf5d3edu, 0x5812631au, 0xa2f79cd6u, 0x14def9deu,   // (word 2 was byte-swapped)
                                 0, 0, 0, 0x10000000u };
 static void bn_zero(BN& r) { memset(&r, 0, sizeof r); }
 static void bn_frombytes(BN& r, const uint8_t* in, size_t n) {
@@ -940,12 +949,13 @@ static bool parse_cert(const std::vector<uint8_t>& blob, CertInfo& out) {
   if (memcmp(blob.data(), CERT_MAGIC, 4) != 0) return false;
   Reader r(blob.data() + 4, blob.size() - 4);
   size_t slen = r.u8();
-  out.subject.assign((const char*)r.p + r.i, slen); r.take(nullptr, 0);
-  out.subject = std::string((const char*)(r.p + r.i), slen); r.vec(slen);
+  std::vector<uint8_t> subj = r.vec(slen);          // bounds-checked (was read before the length check)
+  out.subject.assign(subj.begin(), subj.end());
   r.take(out.pubkey, 32);
   out.not_before = r.i64(); out.not_after = r.i64();
   size_t ilen = r.u8();
-  out.issuer = std::string((const char*)(r.p + r.i), ilen); r.vec(ilen);
+  std::vector<uint8_t> iss = r.vec(ilen);
+  out.issuer.assign(iss.begin(), iss.end());
   if (!r.ok || r.rem() != 64) return false;
   out.sig = r.vec(64);
   out.tbs.assign(blob.begin(), blob.end() - 64);
@@ -1010,7 +1020,17 @@ static NetInit g_netinit;
 
 struct SocketBIO : BIO {
   sock_t s;
-  explicit SocketBIO(sock_t s_) : s(s_) {}
+  explicit SocketBIO(sock_t s_) : s(s_) {
+    // a peer that stops talking must not hang us forever (the demo server serves one client at a time)
+#ifdef _WIN32
+    DWORD ms = 30000; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ms, sizeof ms);
+#else
+    timeval tv; tv.tv_sec = 30; tv.tv_usec = 0; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#  ifdef SO_NOSIGPIPE
+    int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);   // macOS: no SIGPIPE
+#  endif
+#endif
+  }
   ~SocketBIO() override { if (s != BAD_SOCK) sock_close(s); }
   int read(uint8_t* buf, size_t len) override {
     int r = recv(s, (char*)buf, (int)len, 0);
@@ -1019,21 +1039,25 @@ struct SocketBIO : BIO {
   int write(const uint8_t* buf, size_t len) override {
     size_t off = 0;
     while (off < len) {
+#ifdef MSG_NOSIGNAL
+      int r = send(s, (const char*)buf + off, (int)(len - off), MSG_NOSIGNAL);  // a closed peer must not kill us
+#else
       int r = send(s, (const char*)buf + off, (int)(len - off), 0);
+#endif
       if (r <= 0) return -1;
       off += (size_t)r;
     }
     return (int)len;
   }
 };
-static sock_t tcp_listen(uint16_t port, uint16_t* actual_port) {
+static sock_t tcp_listen(uint16_t port, uint16_t* actual_port, const char* bind_addr = "127.0.0.1") {
   sock_t s = socket(AF_INET, SOCK_STREAM, 0);
   if (s == BAD_SOCK) return BAD_SOCK;
   int one = 1;
   setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof one);
   sockaddr_in a; memset(&a, 0, sizeof a);
   a.sin_family = AF_INET;
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (inet_pton(AF_INET, bind_addr, &a.sin_addr) != 1) { sock_close(s); return BAD_SOCK; }
   a.sin_port = htons(port);
   if (bind(s, (sockaddr*)&a, sizeof a) || listen(s, 8)) { sock_close(s); return BAD_SOCK; }
   if (actual_port) {
@@ -1124,8 +1148,8 @@ private:
   int send_alert(uint8_t code);
   int recv_record(uint8_t& type, std::vector<uint8_t>& payload);
   int next_hs_msg(uint8_t& type, std::vector<uint8_t>& body, std::vector<uint8_t>& raw);
-  void expand_label(const uint8_t secret[32], const char* label,
-                    const uint8_t* ctx, size_t ctxlen, uint8_t* out, size_t outlen = 32);
+  static void expand_label(const uint8_t secret[32], const char* label,
+                           const uint8_t* ctx, size_t ctxlen, uint8_t* out, size_t outlen = 32);
   static Keys make_keys(const uint8_t secret[32]);
   void derive_handshake(const uint8_t shared[32], const uint8_t h1[32]);
   void derive_app(const uint8_t h_final[32]);
@@ -1474,6 +1498,9 @@ int Connection::handshake_server() {
 
   uint8_t h_sf[32]; { Sha256 s = transcript_; s.final(h_sf); }
   derive_app(h_sf);
+  // the client's Finished still comes under the client *handshake* key: switch our receive
+  // side to the application key only after it (before, the server tried the app key -> always failed)
+  Keys recv_app_later = recv_app_; recv_app_.active = false;
 
   if (next_hs_msg(t, body, raw) != OK) return ERR_IO;
   if (t != HS_FINISHED) return fail(ERR_PROTO, AL_UNEXPECTED, "expected client Finished");
@@ -1481,6 +1508,7 @@ int Connection::handshake_server() {
   if (body.size() != 32 || memcmp(body.data(), expect, 32) != 0)
     return fail(ERR_CRYPTO, AL_DECRYPT, "client Finished mismatch");
   transcript_.update(raw.data(), raw.size());
+  recv_app_ = recv_app_later;
 
   CertInfo ci;
   if (!cfg_.use_psk && parse_cert(cfg_.cert, ci)) peer_subject_ = ci.subject;
@@ -1562,7 +1590,7 @@ static void selftest_crypto() {
 
   printf("[crypto] ChaCha20 / Poly1305 / AEAD (RFC 8439)\n");
   { uint8_t key[32]; for (int i = 0; i < 32; i++) key[i] = (uint8_t)i;
-    uint8_t nonce[12] = {0,0,0,0, 0,0,0,0x09, 0,0,0,0};
+    uint8_t nonce[12] = {0,0,0,0x09, 0,0,0,0x4a, 0,0,0,0};   // RFC 8439 2.3.2 nonce
     uint8_t out[64];
     chacha20_block(key, 1, nonce, out);
     MTLS_CHECK(hex_matches(out, 64,
@@ -1585,10 +1613,10 @@ static void selftest_crypto() {
     std::vector<uint8_t> ct;
     aead_seal(key, nonce, aad.data(), aad.size(), (const uint8_t*)pt, strlen(pt), ct);
     MTLS_CHECK(hex_matches(ct.data(), ct.size(),
-      "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b"
-      "f91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d8"
-      "07ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab7793736"
-      "5af90bbf74a35be6b40b8eedf2785e42874d"
+      "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+      "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+      "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+      "3ff4def08e4b7a9de576d26586cec64b6116"
       "1ae10b594f09e26a7e902ecbd0600691"), "aead seal 2.8.2");
     std::vector<uint8_t> rt;
     MTLS_CHECK(aead_open(key, nonce, aad.data(), aad.size(), ct.data(), ct.size(), rt)
@@ -1772,39 +1800,40 @@ static void serve_connection(std::shared_ptr<BIO> bio, const Config& scfg) {
   c.write(reply.data(), reply.size());
   c.close();
 }
-static int run_server(uint16_t port) {
+static int run_server(uint16_t port, const char* bind_addr) {
   CertBundle b;
   if (!ensure_files(b)) { printf("cannot create cert files\n"); return 1; }
   Config scfg; scfg.is_server = true; scfg.cert = b.srv_cert; scfg.key_seed = b.srv_seed;
-  sock_t l = tcp_listen(port, &port);
-  if (l == BAD_SOCK) { printf("bind failed\n"); return 1; }
-  printf("minitls server listening on 127.0.0.1:%u (Ctrl-C to stop)\n", port);
+  sock_t l = tcp_listen(port, &port, bind_addr);
+  if (l == BAD_SOCK) { printf("bind failed (%s:%u)\n", bind_addr, port); return 1; }
+  printf("minitls server listening on %s:%u (Ctrl-C to stop)\n", bind_addr, port);
   for (;;) {
     sock_t s = accept(l, nullptr, nullptr);
     if (s == BAD_SOCK) continue;
     serve_connection(std::make_shared<SocketBIO>(s), scfg);
   }
 }
-static int run_client(const char* host, uint16_t port) {
+static int run_client(const char* host, uint16_t port, const char* expect_name) {
   CertBundle b;
   if (!load_file("minitls_ca.bin", b.ca_cert)) {
     printf("missing minitls_ca.bin (run --server once to generate)\n"); return 1;
   }
   sock_t s = tcp_connect(host, port);
   if (s == BAD_SOCK) { printf("connect failed\n"); return 1; }
-  Config ccfg; ccfg.hostname = host; ccfg.trusted_certs.push_back(b.ca_cert);
+  // the name the certificate must carry: given, else the host - but a loopback IP means "localhost"
+  // (before, --client 127.0.0.1 always failed: the generated certificate is for "localhost")
+  std::string name = expect_name ? expect_name : host;
+  if (!expect_name && (name == "127.0.0.1" || name == "::1")) name = "localhost";
+  Config ccfg; ccfg.hostname = name; ccfg.trusted_certs.push_back(b.ca_cert);
   Connection c(std::make_shared<SocketBIO>(s), ccfg);
   if (c.handshake() != OK) { printf("handshake failed: %s\n", c.error().c_str()); return 1; }
   printf("client: handshake OK, server subject = %s\n", c.peer_subject().c_str());
   std::string msg = "Hello from the minitls client!\n";
-  c.write(msg.data(), msg.size());
-  uint8_t buf[4096]; std::string got;
-  for (;;) {
-    int n = c.read(buf, sizeof buf);
-    if (n <= 0) break;
-    got.append((char*)buf, (size_t)n);
-  }
+  if (c.write(msg.data(), msg.size()) != OK) { printf("write failed: %s\n", c.error().c_str()); return 1; }
+  uint8_t buf[4096]; std::string got; int n;
+  while ((n = c.read(buf, sizeof buf)) > 0) got.append((char*)buf, (size_t)n);
   printf("client received:\n%s", got.c_str());
+  if (n < 0) { printf("read failed: %s\n", c.error().c_str()); return 1; }   // (was ignored)
   c.close();
   return 0;
 }
@@ -1844,16 +1873,20 @@ static int run_demo() {
 }
 
 int main(int argc, char** argv) {
+  setvbuf(stdout, nullptr, _IONBF, 0);            // show progress at once, also when output goes to a log file
   std::string mode = argc > 1 ? argv[1] : "--demo";
   if (mode == "--selftest") return selftest();
-  if (mode == "--server") return run_server(argc > 2 ? (uint16_t)atoi(argv[2]) : 4433);
+  if (mode == "--server")
+    return run_server(argc > 2 ? (uint16_t)atoi(argv[2]) : 4433, argc > 3 ? argv[3] : "127.0.0.1");
   if (mode == "--client")
-    return run_client(argc > 2 ? argv[2] : "127.0.0.1", argc > 3 ? (uint16_t)atoi(argv[3]) : 4433);
+    return run_client(argc > 2 ? argv[2] : "127.0.0.1", argc > 3 ? (uint16_t)atoi(argv[3]) : 4433,
+                      argc > 4 ? argv[4] : nullptr);
   if (mode == "--demo" || mode == "--all") {
     int rc = selftest();
     if (rc != 0) { printf("self-test FAILED — aborting demo\n"); return rc; }
     return run_demo();
   }
-  printf("usage: minitls [--demo|--selftest|--server [port]|--client host [port]]\n");
+  printf("usage: minitls [--demo | --selftest | --server [port] [bind address, 0.0.0.0 = all]\n"
+         "                | --client [host] [port] [certificate name]]\n");
   return 0;
 }
